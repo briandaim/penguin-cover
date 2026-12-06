@@ -8,7 +8,25 @@
   const art = $("art");
 
   const DESIGN_W = 540;   // ancho de diseño de la portada (1 unidad --u = 1px a este ancho)
+  const DESIGN_H = 827;   // alto de diseño (mismo aspect-ratio que .cover en el CSS)
   const EXPORT_W = 2400;  // ancho en píxeles de la imagen exportada
+  const EXPORT_H = Math.round(EXPORT_W * DESIGN_H / DESIGN_W); // 3676
+
+  // Resolución nativa de pantalla (vertical) de los lectores más comunes.
+  // La primera opción es la predeterminada.
+  const DEVICES = [
+    { id: "kindle-paperwhite-signature-2024", group: "Kindle", name: "Kindle Paperwhite Signature Edition (2024)", w: 1264, h: 1680 },
+    { id: "kindle-paperwhite-2024", group: "Kindle", name: "Kindle Paperwhite (2024)", w: 1264, h: 1680 },
+    { id: "kindle-colorsoft", group: "Kindle", name: "Kindle Colorsoft / Signature (2024)", w: 1264, h: 1680 },
+    { id: "kindle-2024", group: "Kindle", name: "Kindle (2022 / 2024)", w: 1072, h: 1448 },
+    { id: "kindle-paperwhite-2021", group: "Kindle", name: "Kindle Paperwhite (2021)", w: 1236, h: 1648 },
+    { id: "kindle-oasis", group: "Kindle", name: "Kindle Oasis", w: 1264, h: 1680 },
+    { id: "kindle-scribe", group: "Kindle", name: "Kindle Scribe (2022 / 2024)", w: 1860, h: 2480 },
+    { id: "kobo-clara", group: "Kobo", name: "Kobo Clara BW / Clara Colour / Clara 2E", w: 1072, h: 1448 },
+    { id: "kobo-libra", group: "Kobo", name: "Kobo Libra Colour / Libra 2", w: 1264, h: 1680 },
+    { id: "kobo-sage", group: "Kobo", name: "Kobo Sage", w: 1440, h: 1920 },
+    { id: "kobo-elipsa-2e", group: "Kobo", name: "Kobo Elipsa 2E", w: 1404, h: 1872 },
+  ];
   const TITLE = { min: 14, max: 60, step: 2, initial: 26 };
   let titleSize = TITLE.initial;
 
@@ -90,6 +108,7 @@
 
   /* ---------- 5. Cargar imagen ---------- */
   const FILE_HINT = $("file-name").textContent;
+  let artSrc = null; // imagen del fondo (data URL); se redibuja al exportar
 
   // Se reduce a un máximo de 3000px para que no pese de más (útil en celulares).
   const readImage = (file, maxSide = 3000) =>
@@ -114,6 +133,7 @@
 
   const clearImage = () => {
     art.style.backgroundImage = "";
+    artSrc = null;
     $("file-name").textContent = FILE_HINT;
     $("clear-image").hidden = true;
   };
@@ -125,6 +145,7 @@
     try {
       const dataUrl = await readImage(file);
       art.style.backgroundImage = `url("${dataUrl}")`;
+      artSrc = dataUrl;
       $("file-name").textContent = file.name;
       $("clear-image").hidden = false;
     } catch (err) {
@@ -189,7 +210,8 @@
   };
 
   // Dibuja la imagen como "background-size: contain" dentro de la caja de `el`.
-  const drawContained = async (ctx, el, src, scale) => {
+  // `dy` desplaza en vertical (la franja baja o sube si cambia el alto de salida).
+  const drawContained = async (ctx, el, src, scale, dy = 0) => {
     const style = getComputedStyle(el);
     if (style.display === "none") return;
     const img = await loadImage(src);
@@ -201,7 +223,7 @@
     const w = img.naturalWidth * k;
     const h = img.naturalHeight * k;
     const x = (r.left - c.left) * scale + (boxW - w) / 2;
-    const y = (r.top - c.top) * scale + (boxH - h) / 2;
+    const y = (r.top - c.top) * scale + (boxH - h) / 2 + dy;
 
     ctx.save();
     ctx.globalAlpha = parseFloat(style.opacity) || 1;
@@ -211,36 +233,82 @@
     ctx.restore();
   };
 
-  const renderCover = async () => {
+  // Genera la portada a un tamaño exacto en píxeles, siempre opaca.
+  // La franja blanca y la zona negra conservan su alto; la zona de imagen
+  // absorbe la diferencia de proporción (como background-size: cover).
+  // Así sirve igual para la descarga normal que para la pantalla de un e-reader.
+  const renderCover = async (outW = EXPORT_W, outH = EXPORT_H) => {
     if (typeof html2canvas !== "function") {
       throw new Error("No se pudo cargar html2canvas. Revisa tu conexión e intenta de nuevo.");
     }
     await document.fonts.ready;
     cover.classList.add("exporting"); // quita esquinas redondeadas y sombra
     try {
-      const scale = EXPORT_W / cover.offsetWidth;
-      const canvas = await html2canvas(cover, {
-        scale,
-        backgroundColor: null,
+      // Medidas reales (con decimales): offsetWidth redondea y dejaba
+      // columnas transparentes en el borde derecho.
+      const c = cover.getBoundingClientRect();
+      const bandTop = cover.querySelector(".band").getBoundingClientRect().top - c.top;
+      const k = outW / c.width;                      // px de salida por px CSS
+      const bottomH = Math.round((c.height - bandTop) * k); // franja + zona negra
+      const artH = outH - bottomH;
+
+      // html2canvas solo aporta la franja y los textos; imagen, logo y limón
+      // se dibujan aparte desde el archivo original.
+      const shot = await html2canvas(cover, {
+        scale: k,
+        width: c.width,
+        height: c.height,
+        backgroundColor: "#000",
         useCORS: true,
         logging: false,
         scrollX: 0,
         scrollY: 0,
-        // html2canvas escala mal las imágenes de fondo: las ocultamos en la copia
-        // y las dibujamos después desde el archivo original.
         onclone: (doc) => {
           for (const el of doc.querySelectorAll("#cover .logo, #cover .lemon")) {
             el.style.visibility = "hidden";
           }
+          // Blanco como la franja: la fila de borde entre ambas no sale gris.
+          const a = doc.querySelector("#cover .art");
+          a.style.backgroundImage = "none";
+          a.style.backgroundColor = "#fff";
         },
       });
 
-      const ctx = canvas.getContext("2d");
-      ctx.setTransform(1, 0, 0, 1, 0, 0); // html2canvas deja aplicada su propia escala
-      const k = canvas.width / cover.offsetWidth;
-      await drawContained(ctx, cover.querySelector(".logo"), LOGO_SRC[cover.dataset.logo] || LOGO_SRC.penguin, k);
+      const out = document.createElement("canvas");
+      out.width = outW;
+      out.height = outH;
+      const ctx = out.getContext("2d");
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, outW, outH);
+
+      // 1) Zona de imagen: color de fondo + imagen centrada que cubre la caja.
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, outW, artH);
+      ctx.clip();
+      ctx.fillStyle = getComputedStyle(art).backgroundColor;
+      ctx.fillRect(0, 0, outW, artH);
+      if (artSrc) {
+        const img = await loadImage(artSrc);
+        const s = Math.max(outW / img.naturalWidth, artH / img.naturalHeight);
+        const w = img.naturalWidth * s;
+        const h = img.naturalHeight * s;
+        ctx.drawImage(resample(img, Math.ceil(w), Math.ceil(h)), (outW - w) / 2, (artH - h) / 2, w, h);
+      }
+      ctx.restore();
+
+      // 2) Franja + zona negra, copiadas del render, pegadas abajo.
+      const sy = Math.round(bandTop * k);
+      const sw = Math.min(shot.width, outW);
+      const sh = Math.min(bottomH, shot.height - sy);
+      ctx.drawImage(shot, 0, sy, sw, sh, 0, artH, outW, sh);
+
+      // 3) Logo (se mueve con la franja) y limón (anclado arriba a la derecha).
+      await drawContained(ctx, cover.querySelector(".logo"), LOGO_SRC[cover.dataset.logo] || LOGO_SRC.penguin, k, artH - bandTop * k);
       await drawContained(ctx, cover.querySelector(".lemon"), LEMON_SRC, k);
-      return canvas;
+      return out;
     } finally {
       cover.classList.remove("exporting");
     }
@@ -265,25 +333,51 @@
     setTimeout(() => URL.revokeObjectURL(link.href), 4000);
   };
 
-  const downloadBtn = $("download");
-  downloadBtn.addEventListener("click", async () => {
-    const label = downloadBtn.textContent;
-    downloadBtn.disabled = true;
-    downloadBtn.textContent = "Generando…";
+  // Deshabilita el botón mientras se genera y avisa si algo falla.
+  const withBusy = (btn, task) => async () => {
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Generando…";
     try {
-      const canvas = await renderCover();
-      const blob = await canvasToBlob(canvas, "image/png");
-      saveBlob(blob, `${slugify($("title").value) || "portada"}-cover.png`);
+      await task();
     } catch (err) {
       console.error(err);
       alert(err.message.startsWith("No se pudo cargar html2canvas")
         ? err.message
         : "No se pudo generar la imagen. Abre el sitio con Live Server (http://) y no haciendo doble clic en el archivo.");
     } finally {
-      downloadBtn.disabled = false;
-      downloadBtn.textContent = label;
+      btn.disabled = false;
+      btn.textContent = label;
     }
-  });
+  };
+
+  const fileBase = () => slugify($("title").value) || "portada";
+
+  const downloadBtn = $("download");
+  downloadBtn.addEventListener("click", withBusy(downloadBtn, async () => {
+    const canvas = await renderCover();
+    saveBlob(await canvasToBlob(canvas, "image/png"), `${fileBase()}-cover.png`);
+  }));
+
+  // Selector de e-reader, agrupado por marca.
+  const deviceSelect = $("device-select");
+  for (const group of [...new Set(DEVICES.map((d) => d.group))]) {
+    const og = document.createElement("optgroup");
+    og.label = group;
+    for (const d of DEVICES.filter((x) => x.group === group)) {
+      og.appendChild(new Option(`${d.name} — ${d.w} × ${d.h}`, d.id));
+    }
+    deviceSelect.appendChild(og);
+  }
+  deviceSelect.value = DEVICES[0].id;
+
+  // JPEG: sin canal alfa, que algunos lectores pintan como borde.
+  const deviceBtn = $("download-device");
+  deviceBtn.addEventListener("click", withBusy(deviceBtn, async () => {
+    const d = DEVICES.find((x) => x.id === deviceSelect.value) || DEVICES[0];
+    const canvas = await renderCover(d.w, d.h);
+    saveBlob(await canvasToBlob(canvas, "image/jpeg", 0.95), `${fileBase()}-${d.id}-${d.w}x${d.h}.jpg`);
+  }));
 
   /* =====================================================================
      9. Portada para ebook: EPUB / KEPUB, FB2, CBZ y PDF.
