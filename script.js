@@ -300,10 +300,27 @@
       ctx.restore();
 
       // 2) Franja + zona negra, copiadas del render, pegadas abajo.
+      //    Primero se pintan sus colores exactos de borde a borde: si html2canvas
+      //    deja una columna o fila suavizada en las orillas, no se nota.
+      const bandH = Math.round(cover.querySelector(".band").getBoundingClientRect().height * k);
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, artH, outW, bandH);
       const sy = Math.round(bandTop * k);
       const sw = Math.min(shot.width, outW);
       const sh = Math.min(bottomH, shot.height - sy);
       ctx.drawImage(shot, 0, sy, sw, sh, 0, artH, outW, sh);
+
+      // Las orillas izquierda/derecha y la última fila se repintan con el color
+      // sólido de cada zona (el texto nunca llega ahí: la franja y la zona negra
+      // tienen relleno lateral). Así ningún lector muestra un filo oscuro o claro.
+      const edge = Math.max(2, Math.ceil(k));
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, artH, edge, bandH);
+      ctx.fillRect(outW - edge, artH, edge, bandH);
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, artH + bandH, edge, outH - artH - bandH);
+      ctx.fillRect(outW - edge, artH + bandH, edge, outH - artH - bandH);
+      ctx.fillRect(0, outH - edge, outW, edge);
 
       // 3) Logo (se mueve con la franja) y limón (anclado arriba a la derecha).
       await drawContained(ctx, cover.querySelector(".logo"), LOGO_SRC[cover.dataset.logo] || LOGO_SRC.penguin, k, artH - bandTop * k);
@@ -359,22 +376,43 @@
     saveBlob(await canvasToBlob(canvas, "image/png"), `${fileBase()}-cover.png`);
   }));
 
-  // Selector de e-reader, agrupado por marca.
-  const deviceSelect = $("device-select");
-  for (const group of [...new Set(DEVICES.map((d) => d.group))]) {
-    const og = document.createElement("optgroup");
-    og.label = group;
-    for (const d of DEVICES.filter((x) => x.group === group)) {
-      og.appendChild(new Option(`${d.name} — ${d.w} × ${d.h}`, d.id));
+  // Selectores de e-reader, agrupados por marca. El de la descarga de imagen y
+  // el del ebook van sincronizados: eliges tu lector una vez y vale para ambos.
+  const ORIGINAL = "original";
+  const fillDeviceSelect = (select, withOriginal = false) => {
+    for (const group of [...new Set(DEVICES.map((d) => d.group))]) {
+      const og = document.createElement("optgroup");
+      og.label = group;
+      for (const d of DEVICES.filter((x) => x.group === group)) {
+        og.appendChild(new Option(`${d.name} — ${d.w} × ${d.h}`, d.id));
+      }
+      select.appendChild(og);
     }
-    deviceSelect.appendChild(og);
-  }
-  deviceSelect.value = DEVICES[0].id;
+    if (withOriginal) {
+      const og = document.createElement("optgroup");
+      og.label = "Other";
+      og.appendChild(new Option("Original proportions (not full screen)", ORIGINAL));
+      select.appendChild(og);
+    }
+    select.value = DEVICES[0].id;
+  };
+  const deviceById = (id) => DEVICES.find((x) => x.id === id) || null;
+
+  const deviceSelect = $("device-select");
+  const ebookDeviceSelect = $("ebook-device-select");
+  fillDeviceSelect(deviceSelect);
+  fillDeviceSelect(ebookDeviceSelect, true);
+  deviceSelect.addEventListener("change", () => {
+    if (ebookDeviceSelect.value !== ORIGINAL) ebookDeviceSelect.value = deviceSelect.value;
+  });
+  ebookDeviceSelect.addEventListener("change", () => {
+    if (deviceById(ebookDeviceSelect.value)) deviceSelect.value = ebookDeviceSelect.value;
+  });
 
   // JPEG: sin canal alfa, que algunos lectores pintan como borde.
   const deviceBtn = $("download-device");
   deviceBtn.addEventListener("click", withBusy(deviceBtn, async () => {
-    const d = DEVICES.find((x) => x.id === deviceSelect.value) || DEVICES[0];
+    const d = deviceById(deviceSelect.value) || DEVICES[0];
     const canvas = await renderCover(d.w, d.h);
     saveBlob(await canvasToBlob(canvas, "image/jpeg", 0.95), `${fileBase()}-${d.id}-${d.w}x${d.h}.jpg`);
   }));
@@ -783,9 +821,22 @@
   const coverSource = () => document.querySelector('input[name="cover-source"]:checked').value;
 
   // El botón se habilita cuando hay libro y, si se eligió "My image", también imagen.
+  const sizeHint = $("ebook-size-hint");
+  const refreshSizeHint = () => {
+    const custom = coverSource() === "custom";
+    const d = deviceById(ebookDeviceSelect.value);
+    sizeHint.textContent = !d
+      ? (custom ? "Your image is used as is. It may show bars on the reader's screen." : "Classic proportions. It may show bars on the reader's screen.")
+      : custom
+        ? `Fills the whole ${d.w} × ${d.h} screen. Your image is centered and its edges are trimmed to fit.`
+        : `Fills the whole ${d.w} × ${d.h} screen. Band and text stay the same; the image area adjusts.`;
+  };
+  ebookDeviceSelect.addEventListener("change", refreshSizeHint);
+
   const refreshApply = () => {
     const custom = coverSource() === "custom";
     customRow.hidden = !custom;
+    refreshSizeHint();
     ebookApply.disabled = !ebookFile || (custom && !customFile);
     if (!ebookFile) return;
     const fmt = FORMATS[ebookFormat].label;
@@ -813,6 +864,7 @@
   for (const radio of document.querySelectorAll('input[name="cover-source"]')) {
     radio.addEventListener("change", refreshApply);
   }
+  refreshSizeHint();
   customInput.addEventListener("change", () => {
     const file = customInput.files && customInput.files[0];
     customInput.value = "";
@@ -820,21 +872,43 @@
   });
   customClear.addEventListener("click", () => setCustomFile(null));
 
-  // Imagen propia → canvas (máx. 3000px por lado, sin recortar ni deformar).
-  const fileToCanvas = (file, maxSide = 3000) =>
+  // Imagen propia → canvas.
+  // Sin `size`: máx. 3000px por lado, sin recortar ni deformar.
+  // Con `size` ({ w, h }): tamaño exacto de la pantalla; la imagen se centra y
+  // cubre todo (como background-size: cover), recortando lo que sobre.
+  const fileToCanvas = (file, size = null, maxSide = 3000) =>
     new Promise((resolve, reject) => {
       const src = URL.createObjectURL(file);
       const img = new Image();
       img.onload = () => {
         URL.revokeObjectURL(src);
-        const k = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+        const iw = img.naturalWidth;
+        const ih = img.naturalHeight;
         const canvas = document.createElement("canvas");
-        canvas.width = Math.round(img.naturalWidth * k);
-        canvas.height = Math.round(img.naturalHeight * k);
+        let w, h, x, y;
+        if (size) {
+          canvas.width = size.w;
+          canvas.height = size.h;
+          const s = Math.max(size.w / iw, size.h / ih);
+          w = iw * s;
+          h = ih * s;
+          x = (size.w - w) / 2;
+          y = (size.h - h) / 2;
+        } else {
+          const k = Math.min(1, maxSide / Math.max(iw, ih));
+          canvas.width = Math.round(iw * k);
+          canvas.height = Math.round(ih * k);
+          w = canvas.width;
+          h = canvas.height;
+          x = 0;
+          y = 0;
+        }
         const ctx = canvas.getContext("2d");
         ctx.fillStyle = "#fff"; // fondo blanco para PNG con transparencia (JPEG no la admite)
         ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(resample(img, canvas.width, canvas.height), 0, 0, canvas.width, canvas.height);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(resample(img, Math.ceil(w), Math.ceil(h)), x, y, w, h);
         resolve(canvas);
       };
       img.onerror = () => {
@@ -890,7 +964,10 @@
     setStatus(custom ? "Preparando tu imagen…" : "Generando la portada…");
 
     try {
-      const canvas = custom ? await fileToCanvas(customFile) : await renderCover();
+      const d = deviceById(ebookDeviceSelect.value); // null = proporciones originales
+      const canvas = custom
+        ? await fileToCanvas(customFile, d)
+        : await (d ? renderCover(d.w, d.h) : renderCover());
       const art = {
         width: canvas.width,
         height: canvas.height,
